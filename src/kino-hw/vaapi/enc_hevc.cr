@@ -101,7 +101,7 @@
       end
     end
 
-    # HEVC Main profile (8-bit 4:2:0) low-delay IPPP VA-API encode parameter builder.
+    # HEVC Main (8-bit) and Main 10 (10-bit) 4:2:0 low-delay IPPP VA-API encode parameter builder.
     class HEVCEncoderState
       getter width : Int32
       getter height : Int32
@@ -109,6 +109,7 @@
       getter aligned_height : Int32
       getter fps : Int32
       getter bitrate : Int32
+      getter bit_depth : Int32
       getter gop_size : Int32
       getter vps_nal : Bytes
       getter sps_nal : Bytes
@@ -126,7 +127,7 @@
       @ref_poc : Int32 = 0
       @recon_slot : Int32 = 0
 
-      def initialize(@width : Int32, @height : Int32, @fps : Int32, @bitrate : Int32, *, @amp_enabled : Bool = true, @strong_intra_smoothing : Bool = false)
+      def initialize(@width : Int32, @height : Int32, @fps : Int32, @bitrate : Int32, *, @amp_enabled : Bool = true, @strong_intra_smoothing : Bool = false, @bit_depth : Int32 = 8)
         # Align to 16 (multiple of min CU size 8 and chroma 2) and >= 128 for hardware HEVC LP min size.
         @aligned_width = Math.max(128, (@width + 15) & ~15)
         @aligned_height = Math.max(128, (@height + 15) & ~15)
@@ -183,8 +184,10 @@
       end
 
       private def build_seq_param : LibEncHEVC::VAEncSequenceParameterBufferHEVC
+        is_10bit = @bit_depth == 10
+        bd_minus8 = is_10bit ? 2_u32 : 0_u32
         s = LibEncHEVC::VAEncSequenceParameterBufferHEVC.new
-        s.general_profile_idc = 1_u8 # Main
+        s.general_profile_idc = is_10bit ? 2_u8 : 1_u8 # Main 10 (2) : Main (1)
         s.general_level_idc = @level_idc.to_u8
         s.general_tier_flag = 0_u8
         s.intra_period = @gop_size.to_u32
@@ -195,7 +198,9 @@
         s.pic_height_in_luma_samples = @aligned_height.to_u16
 
         sf = 0_u32
-        sf |= 1_u32 # chroma_format_idc = 1 (4:2:0)
+        sf |= 1_u32          # chroma_format_idc = 1 (4:2:0)
+        sf |= bd_minus8 << 3 # bit_depth_luma_minus8
+        sf |= bd_minus8 << 6 # bit_depth_chroma_minus8
         sf |= (1_u32 << 10) if @strong_intra_smoothing
         sf |= (1_u32 << 11) if @amp_enabled
         sf |= (1_u32 << 16) # low_delay_seq
@@ -279,14 +284,15 @@
       end
 
       private def write_ptl(bw : NALBitWriter) : Nil
-        bw.write_bits(0, 2)        # general_profile_space
-        bw.write_bits(0, 1)        # general_tier_flag
-        bw.write_bits(1, 5)        # general_profile_idc = Main (1)
-        bw.write_bits(1 << 30, 32) # general_profile_compatibility_flag[1] = 1
-        bw.write_bits(1, 1)        # general_progressive_source_flag
-        bw.write_bits(0, 1)        # general_interlaced_source_flag
-        bw.write_bits(1, 1)        # general_non_packed_constraint_flag
-        bw.write_bits(1, 1)        # general_frame_only_constraint_flag
+        is_10bit = @bit_depth == 10
+        bw.write_bits(0, 2)                                 # general_profile_space
+        bw.write_bits(0, 1)                                 # general_tier_flag
+        bw.write_bits(is_10bit ? 2 : 1, 5)                  # general_profile_idc: Main 10 (2) : Main (1)
+        bw.write_bits(is_10bit ? (1 << 29) : (1 << 30), 32) # general_profile_compatibility_flag
+        bw.write_bits(1, 1)                                 # general_progressive_source_flag
+        bw.write_bits(0, 1)                                 # general_interlaced_source_flag
+        bw.write_bits(1, 1)                                 # general_non_packed_constraint_flag
+        bw.write_bits(1, 1)                                 # general_frame_only_constraint_flag
         bw.write_bits(0, 32)
         bw.write_bits(0, 12) # 44 reserved constraint bits
         bw.write_bits(@level_idc, 8)
@@ -334,8 +340,9 @@
           bw.write_bits(0, 1)
         end
 
-        bw.write_ue(0)              # bit_depth_luma_minus8
-        bw.write_ue(0)              # bit_depth_chroma_minus8
+        bd_minus8 = @bit_depth == 10 ? 2 : 0
+        bw.write_ue(bd_minus8)      # bit_depth_luma_minus8
+        bw.write_ue(bd_minus8)      # bit_depth_chroma_minus8
         bw.write_ue(4)              # log2_max_pic_order_cnt_lsb_minus4 (8 bits)
         bw.write_bits(0, 1)         # sps_sub_layer_ordering_info_present_flag
         bw.write_ue(1)              # sps_max_dec_pic_buffering_minus1[0]
@@ -424,18 +431,20 @@
       end
 
       private def build_hvcc(vps : Bytes, sps : Bytes, pps : Bytes) : Bytes
+        is_10bit = @bit_depth == 10
+        bd_byte = is_10bit ? 0xFA_u8 : 0xF8_u8
         io = IO::Memory.new
         be = IO::ByteFormat::BigEndian
-        io.write_byte(1_u8)                                    # configurationVersion
-        io.write_byte(1_u8)                                    # general_profile_idc = Main
-        io.write_bytes(0x4000_0000_u32, be)                    # general_profile_compatibility_flags
-        io.write(Bytes[0xB0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8]) # constraint_indicator_flags
+        io.write_byte(1_u8)                                              # configurationVersion
+        io.write_byte(is_10bit ? 2_u8 : 1_u8)                            # general_profile_idc: Main 10 (2) : Main (1)
+        io.write_bytes(is_10bit ? 0x2000_0000_u32 : 0x4000_0000_u32, be) # general_profile_compatibility_flags
+        io.write(Bytes[0xB0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8])           # constraint_indicator_flags
         io.write_byte(@level_idc.to_u8)
         io.write_bytes(0xF000_u16, be) # min_spatial_segmentation_idc
         io.write_byte(0xFC_u8)         # parallelismType
         io.write_byte(0xFD_u8)         # chromaFormat = 1 (4:2:0)
-        io.write_byte(0xF8_u8)         # bitDepthLumaMinus8 = 0
-        io.write_byte(0xF8_u8)         # bitDepthChromaMinus8 = 0
+        io.write_byte(bd_byte)         # bitDepthLumaMinus8
+        io.write_byte(bd_byte)         # bitDepthChromaMinus8
         io.write_bytes(0_u16, be)      # avgFrameRate
         io.write_byte(0x0F_u8)         # lengthSizeMinusOne = 3 (4-byte NAL length)
         io.write_byte(3_u8)            # numOfArrays = 3 (VPS, SPS, PPS)

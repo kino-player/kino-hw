@@ -807,6 +807,7 @@
       getter fps : Int32
       getter bitrate : Int32
       getter codec : String
+      getter bit_depth : Int32
       getter avcc_config : Bytes = Bytes.empty
       getter hvcc_config : Bytes = Bytes.empty
       getter av1c_config : Bytes = Bytes.empty
@@ -818,8 +819,10 @@
       @frame_index : Int64 = 0_i64
       @self_box : Pointer(Void) = Pointer(Void).null
 
-      def initialize(@width : Int32, @height : Int32, *, @fps : Int32 = 30, @bitrate : Int32 = 2_000_000, @codec : String = "avc1")
+      def initialize(@width : Int32, @height : Int32, *, @fps : Int32 = 30, @bitrate : Int32 = 2_000_000, @codec : String = "avc1", @bit_depth : Int32 = 8)
         raise ArgumentError.new("Video dimensions must be positive") unless @width > 0 && @height > 0
+        raise ArgumentError.new("Unsupported bit_depth #{@bit_depth} (expected 8 or 10)") unless @bit_depth == 8 || @bit_depth == 10
+        raise Error.new("10-bit VideoToolbox encoding is not supported") if @bit_depth != 8
         @self_box = Box.box(self)
         create_session!
       end

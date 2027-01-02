@@ -444,7 +444,7 @@
         seq = SequenceHeader.new
         seq.profile = br.read_bits(3)
         if seq.profile != 0
-          raise Error.new("VA-API AV1 decoder currently supports 8-bit Profile 0 (got profile #{seq.profile})")
+          raise Error.new("VA-API AV1 decoder supports Profile 0 (8-bit and 10-bit 4:2:0, got profile #{seq.profile})")
         end
         seq.still_picture = br.read_bool
         seq.reduced_still_picture_header = br.read_bool
@@ -539,8 +539,8 @@
                         else
                           8
                         end
-        if seq.bit_depth != 8
-          raise Error.new("VA-API AV1 decoder currently supports 8-bit 4:2:0 (got #{seq.bit_depth}-bit)")
+        if seq.bit_depth != 8 && seq.bit_depth != 10
+          raise Error.new("VA-API AV1 decoder supports 8-bit and 10-bit 4:2:0 (got #{seq.bit_depth}-bit)")
         end
         seq.mono_chrome = seq.profile == 1 ? false : br.read_bool
         color_desc_present = br.read_bool
@@ -989,7 +989,7 @@
         pic = LibAV1::VADecPictureParameterBufferAV1.new
         pic.profile = seq.profile.to_u8
         pic.order_hint_bits_minus_1 = seq.order_hint_bits_minus_1.to_u8
-        pic.bit_depth_idx = 0_u8
+        pic.bit_depth_idx = seq.bit_depth == 10 ? 1_u8 : 0_u8
         pic.matrix_coefficients = seq.matrix_coefficients.to_u8
 
         sf = 0_u32

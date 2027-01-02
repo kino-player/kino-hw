@@ -151,12 +151,13 @@
       end
     end
 
-    # AV1 Profile 0 (Main 8-bit 4:2:0) low-delay IPPP VA-API encode parameter builder.
+    # AV1 Profile 0 (Main 8-bit & 10-bit 4:2:0) low-delay IPPP VA-API encode parameter builder.
     class AV1EncoderState
       getter width : Int32
       getter height : Int32
       getter fps : Int32
       getter bitrate : Int32
+      getter bit_depth : Int32
       getter gop_size : Int32
       getter seq_header_obu : Bytes
       getter av1c_config : Bytes
@@ -181,6 +182,7 @@
         obu_size_bytes_minus1 : Int32 = 3,
         tx_mode_support : Int32 = 4,
         @use_cqp : Bool = false,
+        @bit_depth : Int32 = 8,
       )
         @gop_size = Math.max(1, @fps)
         @obu_size_bytes = obu_size_bytes_minus1 + 1
@@ -261,10 +263,11 @@
         s.bits_per_second = @use_cqp ? 0_u32 : @bitrate.to_u32
 
         sf = 0_u32
-        sf |= (1_u32 << 8)  # enable_order_hint = 1
-        sf |= (1_u32 << 12) # enable_cdef = 1
-        sf |= (1_u32 << 17) # subsampling_x = 1
-        sf |= (1_u32 << 18) # subsampling_y = 1
+        sf |= (1_u32 << 8)                      # enable_order_hint = 1
+        sf |= (1_u32 << 12)                     # enable_cdef = 1
+        sf |= (2_u32 << 14) if @bit_depth == 10 # bit_depth_minus8 = 2 (10-bit)
+        sf |= (1_u32 << 17)                     # subsampling_x = 1
+        sf |= (1_u32 << 18)                     # subsampling_y = 1
         s.seq_fields = sf
         s.order_hint_bits_minus_1 = 7_u8
         s
@@ -310,12 +313,12 @@
         bw.write_bits(0, 1) # enable_restoration
 
         # color_config()
-        bw.write_bits(0, 1) # high_bitdepth = 0 (8-bit)
-        bw.write_bits(0, 1) # mono_chrome = 0
-        bw.write_bits(0, 1) # color_description_present_flag = 0
-        bw.write_bits(0, 1) # color_range = 0 (limited)
-        bw.write_bits(0, 2) # chroma_sample_position = 0 (CSP_UNKNOWN)
-        bw.write_bits(0, 1) # separate_uv_delta_q = 0
+        bw.write_bits(@bit_depth == 10 ? 1 : 0, 1) # high_bitdepth (1=10-bit, 0=8-bit)
+        bw.write_bits(0, 1)                        # mono_chrome = 0
+        bw.write_bits(0, 1)                        # color_description_present_flag = 0
+        bw.write_bits(0, 1)                        # color_range = 0 (limited)
+        bw.write_bits(0, 2)                        # chroma_sample_position = 0 (CSP_UNKNOWN)
+        bw.write_bits(0, 1)                        # separate_uv_delta_q = 0
 
         bw.write_bits(0, 1)               # film_grain_params_present = 0
         bw.finish_obu(1, @obu_size_bytes) # OBU_SEQUENCE_HEADER = 1
@@ -486,9 +489,9 @@
 
       private def build_av1c(seq_obu : Bytes) : Bytes
         out = Bytes.new(4 + seq_obu.size)
-        out[0] = 0x81_u8                   # marker=1, version=1
-        out[1] = (@level_idx & 0x1F).to_u8 # seq_profile=0, seq_level_idx_0
-        out[2] = 0x0C_u8                   # tier=0, high_bitdepth=0, twelve_bit=0, monochrome=0, subsampling_x=1, subsampling_y=1, csp=0
+        out[0] = 0x81_u8                              # marker=1, version=1
+        out[1] = (@level_idx & 0x1F).to_u8            # seq_profile=0, seq_level_idx_0
+        out[2] = @bit_depth == 10 ? 0x4C_u8 : 0x0C_u8 # tier=0, high_bitdepth, twelve_bit=0, monochrome=0, subsampling_x=1, subsampling_y=1, csp=0
         out[3] = 0x00_u8
         out[4, seq_obu.size].copy_from(seq_obu)
         out

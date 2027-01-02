@@ -258,6 +258,10 @@
           @crop_left * crop_unit_x
         end
 
+        def bit_depth : Int32
+          @bit_depth_luma_minus8 + 8
+        end
+
         def crop_top_px : Int32
           @crop_top * crop_unit_y
         end
@@ -546,8 +550,9 @@
 
         sps.bit_depth_luma_minus8 = br.read_ue
         sps.bit_depth_chroma_minus8 = br.read_ue
-        if sps.bit_depth_luma_minus8 != 0 || sps.bit_depth_chroma_minus8 != 0
-          raise Error.new("VA-API HEVC decoder currently supports 8-bit Main profile (got #{sps.bit_depth_luma_minus8 + 8}-bit)")
+        unless (sps.bit_depth_luma_minus8 == 0 && sps.bit_depth_chroma_minus8 == 0) ||
+               (sps.bit_depth_luma_minus8 == 2 && sps.bit_depth_chroma_minus8 == 2)
+          raise Error.new("VA-API HEVC decoder supports 8-bit Main and 10-bit Main 10 profiles (got #{sps.bit_depth_luma_minus8 + 8}-bit)")
         end
         sps.log2_max_pic_order_cnt_lsb_minus4 = br.read_ue
 
@@ -1300,6 +1305,8 @@
         dcw0 = StaticArray(StaticArray(Int8, 2), 15).new(StaticArray[0_i8, 0_i8])
         co0 = StaticArray(StaticArray(Int8, 2), 15).new(StaticArray[0_i8, 0_i8])
         c_denom = sl.luma_log2_weight_denom + sl.delta_chroma_log2_weight_denom
+        c_shift = sps.bit_depth_chroma_minus8
+        c_half = 1 << (7 + c_shift)
 
         n0.times do |i|
           if lw0_f[i]
@@ -1307,7 +1314,7 @@
             off = br.read_se
             if i < 15
               dlw0[i] = dw.to_i8
-              lo0[i] = off.to_i8
+              lo0[i] = (off >> sps.bit_depth_luma_minus8).clamp(-128, 127).to_i8
             end
           end
           if cw0_f[i]
@@ -1317,8 +1324,8 @@
               dcw0[i] = StaticArray[dw0.to_i8, dw1.to_i8]
               w0 = (1 << c_denom) + dw0
               w1 = (1 << c_denom) + dw1
-              off0 = (128 + do0 - ((128 * w0) >> c_denom)).clamp(-128, 127)
-              off1 = (128 + do1 - ((128 * w1) >> c_denom)).clamp(-128, 127)
+              off0 = ((c_half + do0 - ((c_half * w0) >> c_denom)) >> c_shift).clamp(-128, 127)
+              off1 = ((c_half + do1 - ((c_half * w1) >> c_denom)) >> c_shift).clamp(-128, 127)
               co0[i] = StaticArray[off0.to_i8, off1.to_i8]
             end
           end

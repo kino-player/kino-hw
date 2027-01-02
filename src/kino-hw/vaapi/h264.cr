@@ -174,6 +174,21 @@
         property crop_right : Int32 = 0
         property crop_top : Int32 = 0
         property crop_bottom : Int32 = 0
+        property video_full_range_flag : Bool = false
+        property matrix_coefficients : Int32 = 2
+
+        def color_space : Kino::Video::ColorSpace
+          case @matrix_coefficients
+          when 1    then Kino::Video::ColorSpace::BT709
+          when 9    then Kino::Video::ColorSpace::BT2020
+          when 5, 6 then Kino::Video::ColorSpace::BT601
+          else           display_height >= 720 ? Kino::Video::ColorSpace::BT709 : Kino::Video::ColorSpace::BT601
+          end
+        end
+
+        def color_range : Kino::Video::ColorRange
+          @video_full_range_flag ? Kino::Video::ColorRange::Full : Kino::Video::ColorRange::Limited
+        end
 
         def coded_width : Int32
           (@pic_width_in_mbs_minus1 + 1) * 16
@@ -550,6 +565,22 @@
           sps.crop_right = br.read_ue
           sps.crop_top = br.read_ue
           sps.crop_bottom = br.read_ue
+        end
+
+        if br.remaining_bits > 0 && br.read_bool   # vui_parameters_present_flag
+          if br.remaining_bits > 0 && br.read_bool # aspect_ratio_info_present_flag
+            idc = br.read_bits(8)
+            br.read_bits(32) if idc == 255
+          end
+          br.read_bit if br.remaining_bits > 0 && br.read_bool # overscan_info_present_flag
+          if br.remaining_bits > 0 && br.read_bool             # video_signal_type_present_flag
+            br.read_bits(3)                                    # video_format
+            sps.video_full_range_flag = br.read_bool
+            if br.remaining_bits > 0 && br.read_bool # colour_description_present_flag
+              br.read_bits(16)                       # colour_primaries + transfer_characteristics
+              sps.matrix_coefficients = br.read_bits(8)
+            end
+          end
         end
 
         @sps_map[sps.sps_id] = sps

@@ -898,6 +898,323 @@ describe Kino::HW do
         end
       end
     end
+
+    it "hardware-decodes 10-bit HEVC Main 10, VP9 Profile 2, and AV1 Profile 0 streams with PSNR > 45 dB" do
+      next unless Kino::HW.available?
+      ffmpeg = Process.find_executable("ffmpeg")
+      next unless ffmpeg
+      probe = Kino::HW::VAAPI.probe
+
+      # 1. HEVC Main 10 (libx265 -pix_fmt yuv420p10le)
+      if probe.decode_profile_sets["hvc1"]?.try(&.includes?(Kino::HW::VAAPI::VA_PROFILE_HEVC_MAIN10))
+        hevc_tmp = File.tempfile("kino-hw-hevc10-ref", ".h265")
+        yuv_tmp = File.tempfile("kino-hw-hevc10-ref", ".yuv")
+        begin
+          enc_ok = Process.run(
+            ffmpeg,
+            [
+              "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25:duration=0.6",
+              "-c:v", "libx265", "-pix_fmt", "yuv420p10le", "-x265-params", "bframes=0:log-level=error",
+              hevc_tmp.path,
+            ],
+            output: Process::Redirect::Close,
+            error: Process::Redirect::Close,
+          ).success?
+          enc_ok.should be_true
+
+          dec_ok = Process.run(
+            ffmpeg,
+            ["-y", "-v", "error", "-i", hevc_tmp.path, "-f", "rawvideo", "-pix_fmt", "yuv420p", yuv_tmp.path],
+            output: Process::Redirect::Close,
+            error: Process::Redirect::Close,
+          ).success?
+          dec_ok.should be_true
+
+          nals = Kino::HW::AnnexB.split_nals(File.read(hevc_tmp.path).to_slice)
+          param_nals = [] of Bytes
+          au_list = [] of Array(Bytes)
+          cur_au = [] of Bytes
+          nals.each do |nal|
+            next if nal.size < 2
+            nt = ((nal[0] >> 1) & 0x3F_u8).to_i32
+            if nt == 32 || nt == 33 || nt == 34
+              param_nals << nal
+            elsif nt <= 21
+              unless cur_au.empty?
+                au_list << cur_au
+                cur_au = [] of Bytes
+              end
+              cur_au << nal
+            end
+          end
+          au_list << cur_au unless cur_au.empty?
+
+          frames = [] of Kino::Video::Frame
+          dec = Kino::HW::VideoDecoder.new("hvc1", width: 320, height: 240)
+          begin
+            au_list.each_with_index do |au, idx|
+              pkt = idx == 0 ? Kino::HW::AnnexB.pack_avcc(param_nals + au) : Kino::HW::AnnexB.pack_avcc(au)
+              if frame = dec.decode_sample(pkt, pts: idx / 25.0, duration: 1.0 / 25.0, index: idx)
+                frames << frame
+              end
+            end
+          ensure
+            dec.close
+          end
+
+          ref_yuv = File.read(yuv_tmp.path).to_slice
+          y_sz = 320 * 240
+          uv_sz = 160 * 120
+          frame_sz = y_sz + uv_sz * 2
+          frames.size.should eq(ref_yuv.size // frame_sz)
+          y_out = Bytes.new(y_sz)
+          u_out = Bytes.new(uv_sz)
+          v_out = Bytes.new(uv_sz)
+          frames.each_with_index do |frame, i|
+            frame.pixel_format.should eq(Kino::Video::PixelFormat::NV12)
+            frame.to_i420(y_out, u_out, v_out)
+            base = i * frame_sz
+            plane_psnr(y_out, ref_yuv[base, y_sz]).should be > 45.0
+            plane_psnr(u_out, ref_yuv[base + y_sz, uv_sz]).should be > 45.0
+            plane_psnr(v_out, ref_yuv[base + y_sz + uv_sz, uv_sz]).should be > 45.0
+          end
+        ensure
+          hevc_tmp.delete
+          yuv_tmp.delete
+        end
+      end
+
+      # 2. VP9 Profile 2 (libvpx-vp9 -profile:v 2 -pix_fmt yuv420p10le)
+      if probe.decode_profile_sets["vp09"]?.try(&.includes?(Kino::HW::VAAPI::VA_PROFILE_VP9_PROFILE2))
+        ivf_tmp = File.tempfile("kino-hw-vp9-10-ref", ".ivf")
+        yuv_tmp = File.tempfile("kino-hw-vp9-10-ref", ".yuv")
+        begin
+          enc_ok = Process.run(
+            ffmpeg,
+            [
+              "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25:duration=0.6",
+              "-c:v", "libvpx-vp9", "-profile:v", "2", "-pix_fmt", "yuv420p10le",
+              "-b:v", "500k", "-deadline", "realtime", "-cpu-used", "8",
+              ivf_tmp.path,
+            ],
+            output: Process::Redirect::Close,
+            error: Process::Redirect::Close,
+          ).success?
+          enc_ok.should be_true
+
+          dec_ok = Process.run(
+            ffmpeg,
+            ["-y", "-v", "error", "-i", ivf_tmp.path, "-f", "rawvideo", "-pix_fmt", "yuv420p", yuv_tmp.path],
+            output: Process::Redirect::Close,
+            error: Process::Redirect::Close,
+          ).success?
+          dec_ok.should be_true
+
+          w, h, packets = extract_ivf_packets(File.read(ivf_tmp.path).to_slice)
+          ref_yuv = File.read(yuv_tmp.path).to_slice
+          y_sz = w * h
+          uv_sz = ((w + 1) // 2) * ((h + 1) // 2)
+          frame_sz = y_sz + uv_sz * 2
+
+          frames = [] of Kino::Video::Frame
+          dec = Kino::HW::VideoDecoder.new("vp09", width: w, height: h)
+          begin
+            packets.each_with_index do |pkt, idx|
+              if frame = dec.decode_sample(pkt, pts: idx / 25.0, duration: 1.0 / 25.0, index: idx)
+                frames << frame
+              end
+            end
+          ensure
+            dec.close
+          end
+
+          frames.size.should eq(ref_yuv.size // frame_sz)
+          y_out = Bytes.new(y_sz)
+          u_out = Bytes.new(uv_sz)
+          v_out = Bytes.new(uv_sz)
+          frames.each_with_index do |frame, i|
+            frame.pixel_format.should eq(Kino::Video::PixelFormat::NV12)
+            frame.to_i420(y_out, u_out, v_out)
+            base = i * frame_sz
+            plane_psnr(y_out, ref_yuv[base, y_sz]).should be > 45.0
+            plane_psnr(u_out, ref_yuv[base + y_sz, uv_sz]).should be > 45.0
+            plane_psnr(v_out, ref_yuv[base + y_sz + uv_sz, uv_sz]).should be > 45.0
+          end
+        ensure
+          ivf_tmp.delete
+          yuv_tmp.delete
+        end
+      end
+
+      # 3. AV1 Profile 0 10-bit (libsvtav1 -pix_fmt yuv420p10le)
+      if probe.decode_profile_sets["av01"]?.try(&.includes?(Kino::HW::VAAPI::VA_PROFILE_AV1_PROFILE0))
+        ivf_tmp = File.tempfile("kino-hw-av1-10-ref", ".ivf")
+        yuv_tmp = File.tempfile("kino-hw-av1-10-ref", ".yuv")
+        begin
+          enc_ok = Process.run(
+            ffmpeg,
+            [
+              "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25:duration=0.6",
+              "-c:v", "libsvtav1", "-preset", "8", "-pix_fmt", "yuv420p10le",
+              ivf_tmp.path,
+            ],
+            output: Process::Redirect::Close,
+            error: Process::Redirect::Close,
+          ).success?
+          enc_ok.should be_true
+
+          dec_ok = Process.run(
+            ffmpeg,
+            ["-y", "-v", "error", "-i", ivf_tmp.path, "-f", "rawvideo", "-pix_fmt", "yuv420p", yuv_tmp.path],
+            output: Process::Redirect::Close,
+            error: Process::Redirect::Close,
+          ).success?
+          dec_ok.should be_true
+
+          w, h, packets = extract_ivf_packets(File.read(ivf_tmp.path).to_slice)
+          ref_yuv = File.read(yuv_tmp.path).to_slice
+          y_sz = w * h
+          uv_sz = ((w + 1) // 2) * ((h + 1) // 2)
+          frame_sz = y_sz + uv_sz * 2
+
+          frames = [] of Kino::Video::Frame
+          dec = Kino::HW::VideoDecoder.new("av01", width: w, height: h)
+          begin
+            packets.each_with_index do |pkt, idx|
+              if frame = dec.decode_sample(pkt, pts: idx / 25.0, duration: 1.0 / 25.0, index: idx)
+                frames << frame
+              end
+            end
+          ensure
+            dec.close
+          end
+
+          frames.size.should eq(ref_yuv.size // frame_sz)
+          y_out = Bytes.new(y_sz)
+          u_out = Bytes.new(uv_sz)
+          v_out = Bytes.new(uv_sz)
+          frames.each_with_index do |frame, i|
+            frame.pixel_format.should eq(Kino::Video::PixelFormat::NV12)
+            frame.to_i420(y_out, u_out, v_out)
+            base = i * frame_sz
+            plane_psnr(y_out, ref_yuv[base, y_sz]).should be > 45.0
+            plane_psnr(u_out, ref_yuv[base + y_sz, uv_sz]).should be > 45.0
+            plane_psnr(v_out, ref_yuv[base + y_sz + uv_sz, uv_sz]).should be > 45.0
+          end
+        ensure
+          ivf_tmp.delete
+          yuv_tmp.delete
+        end
+      end
+    end
+
+    it "round-trips 10-bit hardware HEVC Main 10, VP9 Profile 2, and AV1 Profile 0 encode and decode" do
+      next unless Kino::HW.available?
+      ffmpeg = Process.find_executable("ffmpeg")
+      ffprobe = Process.find_executable("ffprobe")
+      probe = Kino::HW::VAAPI.probe
+
+      [
+        {"hvc1", Kino::HW::VAAPI::VA_PROFILE_HEVC_MAIN10, "Main 10", ".h265"},
+        {"vp09", Kino::HW::VAAPI::VA_PROFILE_VP9_PROFILE2, "Profile 2", ".ivf"},
+        {"av01", Kino::HW::VAAPI::VA_PROFILE_AV1_PROFILE0, "Main", ".ivf"},
+      ].each do |codec, va_profile, expected_profile, ext|
+        next unless probe.encode_profile_map.has_key?(va_profile) && Kino::HW.decode_supported?(codec)
+
+        width = 320
+        height = 240
+        src_frames = Array(Bytes).new(10) { |idx| make_gradient_rgba(width, height, idx * 12) }
+
+        samples = [] of Kino::HW::VideoEncoder::EncodedSample
+        cfg = Bytes.empty
+        enc = Kino::HW::VideoEncoder.new(width, height, fps: 5, bitrate: 1_500_000, codec: codec, bit_depth: 10)
+        enc.bit_depth.should eq(10)
+        begin
+          src_frames.each_with_index do |rgba, idx|
+            samples.concat(enc.encode_frame(Kino::Video::Frame.from_rgba(rgba, width, height, index: idx)))
+          end
+          cfg = case codec
+                when "hvc1" then enc.hvcc_config
+                when "av01" then enc.av1c_config
+                else             Bytes.empty
+                end
+        ensure
+          enc.close
+        end
+
+        samples.size.should eq(src_frames.size)
+        samples[0].keyframe.should be_true
+        samples[5].keyframe.should be_true
+
+        decoded = [] of Kino::Video::Frame
+        dec = Kino::HW::VideoDecoder.new(codec, cfg, width: width, height: height)
+        begin
+          samples.each_with_index do |sample, idx|
+            if frame = dec.decode_sample(sample.data, index: idx, keyframe: sample.keyframe)
+              decoded << frame
+            end
+          end
+        ensure
+          dec.close
+        end
+
+        decoded.size.should eq(src_frames.size)
+        decoded.each_with_index do |frame, idx|
+          frame.width.should eq(width)
+          frame.height.should eq(height)
+          frame.pixel_format.should eq(Kino::Video::PixelFormat::NV12)
+          rgb_psnr(src_frames[idx], frame.to_rgba, width, height).should be > 28.0
+        end
+
+        if ffmpeg && ffprobe
+          tmp = File.tempfile("kino-hw-enc10-#{codec}", ext)
+          yuv_tmp = File.tempfile("kino-hw-enc10-#{codec}", ".yuv")
+          begin
+            write_encoded_test_stream(tmp.path, codec, cfg, width, height, 5, samples)
+
+            probe_out = IO::Memory.new
+            pst = Process.run(
+              ffprobe,
+              ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=profile,pix_fmt", "-of", "csv=p=0", tmp.path],
+              output: probe_out,
+              error: Process::Redirect::Close,
+            )
+            pst.success?.should be_true
+            probe_line = probe_out.to_s.strip
+            probe_line.should contain(expected_profile)
+            probe_line.should contain("yuv420p10le")
+
+            err_io = IO::Memory.new
+            st = Process.run(
+              ffmpeg,
+              ["-y", "-v", "error", "-i", tmp.path, "-f", "rawvideo", "-pix_fmt", "yuv420p", yuv_tmp.path],
+              output: Process::Redirect::Close,
+              error: err_io,
+            )
+            st.success?.should be_true
+            err_io.to_s.strip.should eq("")
+
+            ref_yuv = File.read(yuv_tmp.path).to_slice
+            y_sz = width * height
+            uv_sz = (width // 2) * (height // 2)
+            frame_sz = y_sz + uv_sz * 2
+            y_out = Bytes.new(y_sz)
+            u_out = Bytes.new(uv_sz)
+            v_out = Bytes.new(uv_sz)
+            decoded.each_with_index do |frame, i|
+              frame.to_i420(y_out, u_out, v_out)
+              base = i * frame_sz
+              plane_psnr(y_out, ref_yuv[base, y_sz]).should be > 45.0
+              plane_psnr(u_out, ref_yuv[base + y_sz, uv_sz]).should be > 45.0
+              plane_psnr(v_out, ref_yuv[base + y_sz + uv_sz, uv_sz]).should be > 45.0
+            end
+          ensure
+            tmp.delete
+            yuv_tmp.delete
+          end
+        end
+      end
+    end
   {% end %}
 
   it "supports block-scoped .open auto-close on AnnexBStreamDecoder, AnnexBStreamEncoder, VideoEncoder, and VideoDecoder" do
