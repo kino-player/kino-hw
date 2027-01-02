@@ -95,6 +95,15 @@ module Kino::HW
       @encoder = VideoEncoder.new(@width, @height, fps: @fps, bitrate: bitrate, codec: "avc1")
     end
 
+    def self.open(*args, **kwargs, &)
+      encoder = new(*args, **kwargs)
+      begin
+        yield encoder
+      ensure
+        encoder.close
+      end
+    end
+
     def write_frame(frame : Kino::Video::Frame) : Nil
       samples = @encoder.encode_frame(frame)
       samples.each do |sample|
@@ -104,6 +113,10 @@ module Kino::HW
         end
         AnnexB.avcc_to_annex_b(sample.data, @io)
       end
+    end
+
+    def closed? : Bool
+      @encoder.closed?
     end
 
     def close : Nil
@@ -142,6 +155,8 @@ module Kino::HW
 
   # Streaming hardware H.264 Annex-B decoder reading directly from any Crystal `IO`.
   class AnnexBStreamDecoder
+    getter? closed : Bool = false
+
     @nals : Array(Bytes)
     @nal_pos : Int32 = 0
     @sps : Bytes? = nil
@@ -153,6 +168,15 @@ module Kino::HW
     def initialize(io : IO, *, @fps : Float64 = 30.0)
       raw = io.getb_to_end
       @nals = AnnexB.split_nals(raw)
+    end
+
+    def self.open(*args, **kwargs, &)
+      decoder = new(*args, **kwargs)
+      begin
+        yield decoder
+      ensure
+        decoder.close
+      end
     end
 
     def read_frame : Kino::Video::Frame?
@@ -184,6 +208,8 @@ module Kino::HW
     end
 
     def close : Nil
+      return if @closed
+      @closed = true
       @decoder.try(&.close)
     end
 

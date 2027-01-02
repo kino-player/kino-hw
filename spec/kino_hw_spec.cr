@@ -899,6 +899,108 @@ describe Kino::HW do
       end
     end
   {% end %}
+
+  it "supports block-scoped .open auto-close on AnnexBStreamDecoder, AnnexBStreamEncoder, VideoEncoder, and VideoDecoder" do
+    # AnnexBStreamDecoder.open works on every platform even with empty input
+    captured_annex_dec : Kino::HW::AnnexBStreamDecoder? = nil
+    ret = Kino::HW::AnnexBStreamDecoder.open(IO::Memory.new) do |dec|
+      captured_annex_dec = dec
+      dec.closed?.should be_false
+      :annex_dec_ok
+    end
+    ret.should eq(:annex_dec_ok)
+    captured_annex_dec.not_nil!.closed?.should be_true
+
+    # Manual close inside block is idempotent
+    Kino::HW::AnnexBStreamDecoder.open(IO::Memory.new) do |dec|
+      dec.close
+      dec.closed?.should be_true
+    end
+
+    # Closes on exception
+    err_annex_dec : Kino::HW::AnnexBStreamDecoder? = nil
+    expect_raises(Exception, "boom") do
+      Kino::HW::AnnexBStreamDecoder.open(IO::Memory.new) do |dec|
+        err_annex_dec = dec
+        raise "boom"
+      end
+    end
+    err_annex_dec.not_nil!.closed?.should be_true
+
+    if Kino::HW.available? && Kino::HW.encode_supported?("avc1") && Kino::HW.decode_supported?("avc1")
+      width = 64
+      height = 64
+      frame = Kino::Video::Frame.from_rgba(make_gradient_rgba(width, height, 0), width, height)
+
+      # AnnexBStreamEncoder.open normal + exception
+      annex_io = IO::Memory.new
+      captured_annex_enc : Kino::HW::AnnexBStreamEncoder? = nil
+      enc_ret = Kino::HW::AnnexBStreamEncoder.open(annex_io, width, height, fps: 30) do |enc|
+        captured_annex_enc = enc
+        enc.closed?.should be_false
+        enc.write_frame(frame)
+        :annex_enc_ok
+      end
+      enc_ret.should eq(:annex_enc_ok)
+      captured_annex_enc.not_nil!.closed?.should be_true
+
+      err_annex_enc : Kino::HW::AnnexBStreamEncoder? = nil
+      expect_raises(Exception, "boom") do
+        Kino::HW::AnnexBStreamEncoder.open(IO::Memory.new, width, height) do |enc|
+          err_annex_enc = enc
+          raise "boom"
+        end
+      end
+      err_annex_enc.not_nil!.closed?.should be_true
+
+      # VideoEncoder.open normal + exception
+      captured_venc : Kino::HW::VideoEncoder? = nil
+      avcc = Bytes.empty
+      venc_ret = Kino::HW::VideoEncoder.open(width, height, fps: 30, codec: "avc1") do |enc|
+        captured_venc = enc
+        enc.closed?.should be_false
+        enc.encode_frame(frame)
+        avcc = enc.avcc_config
+        :venc_ok
+      end
+      venc_ret.should eq(:venc_ok)
+      captured_venc.not_nil!.closed?.should be_true
+      avcc.empty?.should be_false
+
+      err_venc : Kino::HW::VideoEncoder? = nil
+      expect_raises(Exception, "boom") do
+        Kino::HW::VideoEncoder.open(width, height, codec: "avc1") do |enc|
+          err_venc = enc
+          raise "boom"
+        end
+      end
+      err_venc.not_nil!.closed?.should be_true
+
+      # VideoDecoder.open normal + manual close idempotency + exception
+      captured_vdec : Kino::HW::VideoDecoder? = nil
+      vdec_ret = Kino::HW::VideoDecoder.open("avc1", avcc) do |dec|
+        captured_vdec = dec
+        dec.closed?.should be_false
+        :vdec_ok
+      end
+      vdec_ret.should eq(:vdec_ok)
+      captured_vdec.not_nil!.closed?.should be_true
+
+      Kino::HW::VideoDecoder.open("avc1", avcc) do |dec|
+        dec.close
+        dec.closed?.should be_true
+      end
+
+      err_vdec : Kino::HW::VideoDecoder? = nil
+      expect_raises(Exception, "boom") do
+        Kino::HW::VideoDecoder.open("avc1", avcc) do |dec|
+          err_vdec = dec
+          raise "boom"
+        end
+      end
+      err_vdec.not_nil!.closed?.should be_true
+    end
+  end
 end
 
 private def write_encoded_test_stream(

@@ -14,5 +14,27 @@ module Kino
     alias PixelFormat = Kino::Video::PixelFormat
     alias ColorSpace = Kino::Video::ColorSpace
     alias ColorRange = Kino::Video::ColorRange
+
+    class VideoDecoder
+      def self.open(*args, **kwargs, &)
+        decoder = new(*args, **kwargs)
+        begin
+          yield decoder
+        ensure
+          decoder.close
+        end
+      end
+    end
+
+    class VideoEncoder
+      def self.open(*args, **kwargs, &)
+        encoder = new(*args, **kwargs)
+        begin
+          yield encoder
+        ensure
+          encoder.close
+        end
+      end
+    end
   end
 end
